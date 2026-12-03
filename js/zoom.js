@@ -1,5 +1,5 @@
 /*!
- * Blauw Films — Image Zoom v1.4.0
+ * Blauw Films — Image Zoom v1.4.1
  * https://github.com/BlauwFilms/blauw-zoom · MIT
  *
  * What gets zoom:
@@ -29,7 +29,7 @@
   "use strict";
   if (window.BlauwZoom) return;
 
-  var VERSION = "1.4.0";
+  var VERSION = "1.4.1";
 
   var CFG = {
     ZOOM_STEP:     0.12,
@@ -98,12 +98,22 @@
 
   function applyTransform(animate) {
     if (!zoomImg) return;
+    if (animate && frameId) { cancelAnimationFrame(frameId); frameId = 0; framePending = false; }
     var c = clampPan(state.x, state.y);
     state.x = c.x; state.y = c.y;
     zoomImg.style.transition = animate
       ? "transform 0.18s cubic-bezier(0.25,0.46,0.45,0.94)"
       : "none";
-    zoomImg.style.transform = "translate(" + state.x + "px," + state.y + "px) scale(" + state.scale + ")";
+    zoomImg.style.transform = "translate3d(" + state.x + "px," + state.y + "px,0) scale(" + state.scale + ")";
+  }
+
+  /* Live gestures write at most once per frame, with no transition, so the
+     image follows the finger instead of chasing it. (v1.4.1) */
+  var framePending = false, frameId = 0;
+  function renderFrame() {
+    if (framePending) return;
+    framePending = true;
+    frameId = requestAnimationFrame(function () { framePending = false; frameId = 0; applyTransform(false); });
   }
 
   /* ── Day / night ─────────────────────────────────────────── */
@@ -456,7 +466,7 @@
     if (!state.dragging) return;
     state.x = state.imgStartX + (e.clientX - state.dragStartX);
     state.y = state.imgStartY + (e.clientY - state.dragStartY);
-    applyTransform(false);
+    renderFrame();
   }
 
   function onMouseUp() {
@@ -466,24 +476,35 @@
   }
 
   /* ── Touch: drag, pinch, swipe ───────────────────────────── */
-  var pinchStart = null, pinchScaleStart = null;
+  var pinchStart = null, pinchScaleStart = null, pinchMid = null, pinchFrom = null;
+
+  function midpoint(t) {
+    return { x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 };
+  }
+  function beginDrag(t) {
+    state.dragging   = true;
+    state.dragStartX = t.clientX;
+    state.dragStartY = t.clientY;
+    state.imgStartX  = state.x;
+    state.imgStartY  = state.y;
+  }
 
   function onTouchStart(e) {
     if (!state.open) return;
     if (e.touches.length === 1) {
-      state.dragging   = true;
+      beginDrag(e.touches[0]);
       state.multiTouch = false;
-      state.dragStartX = state.swipeX = e.touches[0].clientX;
-      state.dragStartY = state.swipeY = e.touches[0].clientY;
-      state.imgStartX  = state.x;
-      state.imgStartY  = state.y;
+      state.swipeX = e.touches[0].clientX;
+      state.swipeY = e.touches[0].clientY;
       state.swipeScale = state.scale;
       zoomImg.classList.add("is-dragging");
     } else if (e.touches.length === 2) {
       state.dragging   = false;
       state.multiTouch = true;
-      pinchStart       = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      pinchStart       = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
       pinchScaleStart  = state.scale;
+      pinchMid         = midpoint(e.touches);
+      pinchFrom        = { x: state.x, y: state.y };
     }
   }
 
@@ -493,15 +514,29 @@
     if (e.touches.length === 1 && state.dragging) {
       state.x = state.imgStartX + (e.touches[0].clientX - state.dragStartX);
       state.y = state.imgStartY + (e.touches[0].clientY - state.dragStartY);
-      applyTransform(false);
+      renderFrame();
     } else if (e.touches.length === 2 && pinchStart !== null) {
-      var dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      state.scale = clamp(pinchScaleStart * (dist / pinchStart), CFG.ZOOM_MIN, CFG.ZOOM_MAX);
-      applyTransform(true);
+      var dist  = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      var scale = clamp(pinchScaleStart * (dist / pinchStart), CFG.ZOOM_MIN, CFG.ZOOM_MAX);
+      var ratio = scale / pinchScaleStart;
+      var mid   = midpoint(e.touches);
+      var cx = window.innerWidth / 2, cy = window.innerHeight / 2;
+      /* keep the point between the fingers under the fingers, and let the
+         pair of fingers pan at the same time */
+      state.scale = scale;
+      state.x = (mid.x - cx) - (pinchMid.x - cx - pinchFrom.x) * ratio;
+      state.y = (mid.y - cy) - (pinchMid.y - cy - pinchFrom.y) * ratio;
+      renderFrame();
     }
   }
 
   function onTouchEnd(e) {
+    if (e.touches.length === 1 && state.multiTouch) {
+      /* one finger lifted after a pinch: carry on panning with the other */
+      pinchStart = null; pinchScaleStart = null;
+      beginDrag(e.touches[0]);
+      return;
+    }
     if (e.touches.length !== 0) return;
     var wasDragging = state.dragging;
     state.dragging = false; pinchStart = null; pinchScaleStart = null;
@@ -561,6 +596,7 @@
     document.addEventListener("touchstart", onTouchStart, { passive: false });
     document.addEventListener("touchmove",  onTouchMove,  { passive: false });
     document.addEventListener("touchend",   onTouchEnd);
+    document.addEventListener("touchcancel", onTouchEnd);
     document.addEventListener("wheel",      function (e) { if (state.open) onWheel(e); }, { passive: false });
     document.addEventListener("keydown",    onKeyDown);
   }
